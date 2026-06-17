@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -220,7 +220,9 @@ async function main() {
           `Native runtime probe did not report Bun runtime: ${JSON.stringify(probeResult)}`,
         );
       }
-      if (probeResult.execPath !== probeBinaryPath) {
+      if (
+        await realpath(probeResult.execPath) !== await realpath(probeBinaryPath)
+      ) {
         throw new Error(
           `Native runtime probe execPath mismatch. Expected ${probeBinaryPath}, got ${probeResult.execPath}`,
         );

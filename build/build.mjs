@@ -107,6 +107,23 @@ function readSpawnOutput(command) {
   return result.stdout.toString().trim() || null;
 }
 
+function runCommandOrThrow(command, label) {
+  const result = Bun.spawnSync({
+    cmd: command,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  if (result.exitCode === 0) {
+    return;
+  }
+
+  const stdout = result.stdout?.toString() ?? '';
+  const stderr = result.stderr?.toString() ?? '';
+  throw new Error(
+    `${label} failed with code ${result.exitCode}: ${command.join(' ')}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+  );
+}
+
 function getDarwinRustTargetLinkerEnvName() {
   if (process.platform !== 'darwin') {
     return null;
@@ -399,6 +416,31 @@ function createRuntimeNativeShimPlugin(settings) {
       });
     },
   };
+}
+
+function isDarwinCompileTarget(compileTarget) {
+  return compileTarget
+    ? compileTarget.startsWith('bun-darwin-')
+    : process.platform === 'darwin';
+}
+
+function repairDarwinStandaloneSignature(executablePath, compileTarget) {
+  if (process.platform !== 'darwin' || !isDarwinCompileTarget(compileTarget)) {
+    return;
+  }
+
+  // Bun emits single-file executables by modifying its own signed Mach-O. On
+  // recent macOS versions, that leaves an invalid embedded signature and the
+  // kernel kills the binary before user code runs. Remove the stale signature
+  // first, then apply an ad-hoc signature to the final executable bytes.
+  runCommandOrThrow(
+    ['codesign', '--remove-signature', executablePath],
+    'Removing stale standalone executable signature',
+  );
+  runCommandOrThrow(
+    ['codesign', '--force', '--sign', '-', executablePath],
+    'Ad-hoc signing standalone executable',
+  );
 }
 
 const inlineSourceMapStripPlugin = {
@@ -856,6 +898,8 @@ export async function buildStandaloneExecutable(options = {}) {
       logBuildFailure(result.logs);
       throw new Error('Standalone compile failed');
     }
+
+    repairDarwinStandaloneSignature(outfile, compile.target);
   } finally {
     await rm(stageOneBundle.tempDir, { recursive: true, force: true });
   }
