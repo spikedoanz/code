@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CLI_JS="$SCRIPT_DIR/dist/cli.js"
+PACKAGE_JSON="$SCRIPT_DIR/package.json"
 DEFAULT_MODEL="Kimi 2.7 Coder"
 DEFAULT_CONFIG_DIR="$HOME/.config/noumena/ncode"
 DEFAULT_API_KEY_FILE="$DEFAULT_CONFIG_DIR/api_key"
@@ -57,6 +58,62 @@ resolve_bun_bin() {
   return 1
 }
 
+detect_package_slug() {
+  local os arch libc
+  os="$(uname -s 2>/dev/null || true)"
+  arch="$(uname -m 2>/dev/null || true)"
+
+  case "$os:$arch" in
+    Darwin:arm64) printf '%s\n' "darwin-arm64"; return 0 ;;
+    Darwin:x86_64) printf '%s\n' "darwin-x64"; return 0 ;;
+    Linux:x86_64|Linux:amd64)
+      libc="glibc"
+      if command -v getconf >/dev/null 2>&1; then
+        getconf GNU_LIBC_VERSION >/dev/null 2>&1 || libc="musl"
+      elif ldd --version 2>&1 | grep -qi musl; then
+        libc="musl"
+      fi
+      if [[ "$libc" == "musl" ]]; then
+        printf '%s\n' "linux-x64-musl"
+      else
+        printf '%s\n' "linux-x64"
+      fi
+      return 0
+      ;;
+  esac
+
+  return 1
+}
+
+resolve_packaged_binary() {
+  local package_version package_slug candidate
+
+  if [[ ! -f "$PACKAGE_JSON" ]]; then
+    return 1
+  fi
+
+  package_slug="$(detect_package_slug || true)"
+  if [[ -z "$package_slug" ]]; then
+    return 1
+  fi
+
+  package_version="$(
+    cd "$SCRIPT_DIR" &&
+      "$bun_bin" -e "console.log(require('./package.json').version)" 2>/dev/null
+  )"
+  if [[ -z "$package_version" ]]; then
+    return 1
+  fi
+
+  candidate="$SCRIPT_DIR/.tmp/packages/ncode-$package_version-$package_slug/ncode"
+  if [[ -x "$candidate" ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+
+  return 1
+}
+
 # Keep Noumena Code state isolated from other local tooling and profiles.
 export NCODE_CONFIG_DIR="${NCODE_CONFIG_DIR:-$DEFAULT_CONFIG_DIR}"
 
@@ -102,8 +159,14 @@ if [[ -z "$bun_bin" ]]; then
 fi
 
 if [[ ! -f "$CLI_JS" ]]; then
+  packaged_binary="$(resolve_packaged_binary || true)"
+  if [[ -n "$packaged_binary" ]]; then
+    exec "$packaged_binary" "$@"
+  fi
+
   echo "Missing built CLI at $CLI_JS" >&2
-  echo "Run: cd $SCRIPT_DIR && $bun_bin run build" >&2
+  echo "For the development launcher, run: cd $SCRIPT_DIR && $bun_bin run build:source" >&2
+  echo "For the packaged native binary, run: cd $SCRIPT_DIR && $bun_bin run build, then execute the ncode binary under .tmp/packages/" >&2
   exit 1
 fi
 
