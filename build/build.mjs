@@ -95,6 +95,40 @@ function findFirstExistingPath(paths) {
   return null;
 }
 
+function readSpawnOutput(command) {
+  const result = Bun.spawnSync({
+    cmd: command,
+    stdout: 'pipe',
+    stderr: 'pipe',
+  });
+  if (result.exitCode !== 0 || !result.stdout) {
+    return null;
+  }
+  return result.stdout.toString().trim() || null;
+}
+
+function getDarwinRustTargetLinkerEnvName() {
+  if (process.platform !== 'darwin') {
+    return null;
+  }
+
+  return process.arch === 'arm64'
+    ? 'CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER'
+    : 'CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER';
+}
+
+function setDefaultDarwinCargoLinker(env) {
+  const linkerEnvName = getDarwinRustTargetLinkerEnvName();
+  if (!linkerEnvName || env[linkerEnvName]) {
+    return;
+  }
+
+  const appleCc = readSpawnOutput(['xcrun', '-f', 'cc']);
+  if (appleCc) {
+    env[linkerEnvName] = appleCc;
+  }
+}
+
 function resolveCargoTargetDirectory(rootDir, manifestPath, nativePackageDir) {
   try {
     const metadata = Bun.spawnSync({
@@ -147,6 +181,8 @@ function getCargoBuildEnv(rootDir) {
   if (remapFlags.length > 0) {
     env.RUSTFLAGS = [env.RUSTFLAGS, ...remapFlags].filter(Boolean).join(' ');
   }
+
+  setDefaultDarwinCargoLinker(env);
 
   return env;
 }
@@ -290,24 +326,80 @@ const privatePackageShimPlugin = {
   },
 };
 
-const runtimeNativeShimPlugin = {
-  name: 'runtime-native-shims',
-  setup(build) {
-    build.onResolve({ filter: /^audio-capture-napi$/ }, () => ({
-      path: path.join(rootDir, 'src', 'shims', 'audioCaptureNapi.ts'),
-    }));
+function isMuslHost() {
+  const report = process.report?.getReport?.();
+  const glibcVersionRuntime = report?.header?.glibcVersionRuntime;
+  return process.platform === 'linux' && !glibcVersionRuntime;
+}
 
-    build.onResolve({ filter: /^\.\/sharp$/ }, args => {
-      const normalizedImporter = args.importer.replace(/\\/g, '/');
-      if (normalizedImporter.includes('/node_modules/sharp/lib/')) {
-        return {
-          path: path.join(rootDir, 'src', 'shims', 'sharp', 'sharpBinding.cjs'),
-        };
-      }
-      return null;
-    });
-  },
-};
+function getSharpAssetTargetFromCompileTarget(compileTarget) {
+  if (!compileTarget) {
+    if (process.platform === 'darwin' && process.arch === 'arm64') {
+      return 'darwin-arm64';
+    }
+    if (process.platform === 'darwin' && process.arch === 'x64') {
+      return 'darwin-x64';
+    }
+    if (process.platform === 'linux' && process.arch === 'x64') {
+      return isMuslHost() ? 'linux-x64-musl' : 'linux-x64';
+    }
+    return null;
+  }
+
+  const parts = compileTarget.split('-');
+  if (parts[0] !== 'bun') {
+    return null;
+  }
+
+  const osPart = parts[1];
+  const archPart = parts[2];
+  const libcPart = parts[3];
+  if (osPart === 'darwin' && (archPart === 'arm64' || archPart === 'x64')) {
+    return `darwin-${archPart}`;
+  }
+  if (osPart === 'linux' && archPart === 'x64') {
+    return libcPart === 'musl' ? 'linux-x64-musl' : 'linux-x64';
+  }
+  return null;
+}
+
+function getSharpBindingShimPath(compileTarget) {
+  const sharpAssetTarget = getSharpAssetTargetFromCompileTarget(compileTarget);
+  const shimFileByTarget = {
+    'darwin-arm64': 'sharpBindingDarwinArm64.cjs',
+    'darwin-x64': 'sharpBindingDarwinX64.cjs',
+    'linux-x64': 'sharpBindingLinuxX64.cjs',
+    'linux-x64-musl': 'sharpBindingLinuxMuslX64.cjs',
+  };
+  return path.join(
+    rootDir,
+    'src',
+    'shims',
+    'sharp',
+    shimFileByTarget[sharpAssetTarget] ?? 'sharpBinding.cjs',
+  );
+}
+
+function createRuntimeNativeShimPlugin(settings) {
+  return {
+    name: 'runtime-native-shims',
+    setup(build) {
+      build.onResolve({ filter: /^audio-capture-napi$/ }, () => ({
+        path: path.join(rootDir, 'src', 'shims', 'audioCaptureNapi.ts'),
+      }));
+
+      build.onResolve({ filter: /^\.\/sharp$/ }, args => {
+        const normalizedImporter = args.importer.replace(/\\/g, '/');
+        if (normalizedImporter.includes('/node_modules/sharp/lib/')) {
+          return {
+            path: getSharpBindingShimPath(settings.compileTarget),
+          };
+        }
+        return null;
+      });
+    },
+  };
+}
 
 const inlineSourceMapStripPlugin = {
   name: 'inline-source-map-strip',
@@ -416,6 +508,7 @@ export async function resolveBuildSettings(options = {}) {
     buildMode,
     userType,
     buildFeatures,
+    compileTarget: options.target,
     hasChromeMcpPackage,
     define: {
       'process.env.USER_TYPE': JSON.stringify(userType),
@@ -438,7 +531,7 @@ export async function resolveBuildSettings(options = {}) {
 function createBuildPlugins(settings) {
   const plugins = [
     srcAliasPlugin,
-    runtimeNativeShimPlugin,
+    createRuntimeNativeShimPlugin(settings),
     inlineSourceMapStripPlugin,
   ];
   if (!settings.hasChromeMcpPackage) {
